@@ -911,6 +911,8 @@ function dayRisk(d){
   if(/颱風|豪雨/.test(w)){r.push('可能有豪雨或颱風');lv=2;}
   if(d.beau!==null&&d.beau>=7){r.push(`風力 ${d.beau} 級，帳篷天幕危險`);lv=2;}
   else if(d.beau!==null&&d.beau>=5){r.push(`風力 ${d.beau} 級，要加強營繩營釘`);lv=Math.max(lv,1);}
+  {const gs=[d.day&&d.day.gust,d.night&&d.night.gust].filter(v=>v!==null&&v!==undefined);const g=gs.length?Math.max(...gs):null;
+  if(g!==null&&g>=8&&!(d.beau!==null&&d.beau>=7)){r.push(`陣風 ${g} 級，天幕要收低或收起來`);lv=Math.max(lv,1);}}
   if(lv<2&&/大雨/.test(w)){r.push('可能有大雨');lv=Math.max(lv,1);}
   if(/雷/.test(w)){r.push('可能有雷雨');lv=Math.max(lv,1);}
   if(d.pop!==null&&d.pop>=70&&!/大雨|豪雨/.test(w)){r.push('很可能下雨，帶雨具和地布');lv=Math.max(lv,1);}
@@ -928,14 +930,79 @@ async function loadForecast(p,force){
   try{LDB.put('docs','meta/wxc-'+k,v);}catch(e){}
   return v;
 }
+/* 營地精準點預報：用營地座標向 Open-Meteo 查（免授權碼），會依營地實際海拔計算 */
+WX.pt={};WX.src='pt';
+const WMO=c=>c===0?'晴':c===1?'晴時多雲':c===2?'多雲時晴':c===3?'陰':c===45||c===48?'起霧':c>=51&&c<=57?'毛毛雨':c===61||c===80?'短暫雨':c===63||c===81?'陣雨':c===65||c===82?'大雨':c===66||c===67?'凍雨':(c>=71&&c<=77)||c===85||c===86?'下雪':c===95?'雷陣雨':c>=96?'雷雨冰雹':'—';
+const BEAU=[0.3,1.6,3.4,5.5,8,10.8,13.9,17.2,20.8,24.5,28.5,32.7];
+const toBeau=ms=>{if(ms===null||ms===undefined||isNaN(ms))return null;let b=0;while(b<12&&ms>=BEAU[b])b++;return b;};
+function parseLL(s){
+  s=String(s||'').replace(/，/g,',');
+  const m=s.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/)||s.match(/@(-?\d+\.\d+),\s*(-?\d+\.\d+)/)||s.match(/(-?\d{1,3}\.\d+)\s*[,\s]\s*(-?\d{1,3}\.\d+)/);
+  if(!m)return null;let a=+m[1],b=+m[2];if(a>90&&b<90)[a,b]=[b,a];
+  if(a<21||a>27||b<118||b>123)return null;
+  return {lat:+a.toFixed(5),lon:+b.toFixed(5)};
+}
+function ptDays(h){
+  const map=new Map();const T=h.time||[];
+  for(let i=0;i<T.length;i++){
+    const s=T[i];let date=s.slice(0,10);const hr=+s.slice(11,13);const night=!(hr>=6&&hr<18);
+    if(hr<6){const [y,m,d]=date.split('-').map(Number);const t=new Date(y,m-1,d-1);date=`${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,'0')}-${String(t.getDate()).padStart(2,'0')}`;}
+    const d=map.get(date)||{date,_:{day:[],night:[]}};
+    d._[night?'night':'day'].push({t:h.temperature_2m[i],p:h.precipitation_probability?h.precipitation_probability[i]:null,c:h.weather_code[i],w:h.wind_speed_10m[i],g:h.wind_gusts_10m?h.wind_gusts_10m[i]:null});
+    map.set(date,d);
+  }
+  const half=a=>{
+    if(a.length<3)return null;
+    const ts=a.map(x=>x.t).filter(v=>v!==null),ps=a.map(x=>x.p).filter(v=>v!==null),ws=a.map(x=>x.w).filter(v=>v!==null),gs=a.map(x=>x.g).filter(v=>v!==null);
+    const cs=a.map(x=>x.c).filter(v=>v!==null);const wet=cs.filter(c=>c>=51);
+    let code;if(wet.length>=2)code=Math.max(...wet);else{const n={};cs.forEach(c=>{if(c<51)n[c]=(n[c]||0)+1;});code=+Object.keys(n).sort((x,y)=>n[y]-n[x])[0];}
+    return {wx:WMO(code),code,pop:ps.length?Math.max(...ps):null,tmax:ts.length?Math.max(...ts):null,tmin:ts.length?Math.min(...ts):null,
+      beau:ws.length?toBeau(Math.max(...ws)):null,gust:gs.length?toBeau(Math.max(...gs)):null};
+  };
+  return [...map.values()].sort((a,b)=>a.date.localeCompare(b.date)).map(d=>{
+    d.day=half(d._.day);d.night=half(d._.night);delete d._;
+    const ps=[d.day,d.night].filter(Boolean);if(!ps.length)return null;
+    const nums=k=>ps.map(x=>x[k]).filter(v=>v!==null&&v!==undefined);
+    const pops=nums('pop'),bs=nums('beau'),mx=nums('tmax'),mn=nums('tmin');
+    return Object.assign(d,{wx:(d.day||d.night).wx,pop:pops.length?Math.max(...pops):null,beau:bs.length?Math.max(...bs):null,
+      tmax:mx.length?Math.max(...mx):null,tmin:mn.length?Math.min(...mn):null});
+  }).filter(Boolean);
+}
+async function jget(u,ms){const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms||20000);try{const r=await fetch(u,{signal:ac.signal});if(!r.ok)throw new Error('http '+r.status);return await r.json();}finally{clearTimeout(tm);}}
+async function loadPoint(p,force){
+  const k=p.id;const c=WX.pt[k];const cp=p.camp;
+  if(c&&!force&&c.lat===cp.lat&&c.lon===cp.lon&&Date.now()-c.at<30*60*1000)return c;
+  const r=await jget(`https://api.open-meteo.com/v1/forecast?latitude=${cp.lat}&longitude=${cp.lon}&hourly=temperature_2m,precipitation_probability,weather_code,wind_speed_10m,wind_gusts_10m&timezone=Asia%2FTaipei&forecast_days=8&wind_speed_unit=ms`);
+  const v={at:Date.now(),lat:cp.lat,lon:cp.lon,elev:numOr(r.elevation),days:ptDays(r.hourly||{})};
+  WX.pt[k]=v;try{LDB.put('docs','meta/wxp-'+k,v);}catch(e){}
+  if(v.elev!==null&&cp.elev!==Math.round(v.elev)){cp.elev=Math.round(v.elev);saveWx();}
+  return v;
+}
+/* 鄉鎮公所附近的海拔（氣象署鄉鎮預報的代表點），用來把氣象署溫度換算成營地海拔 */
+async function loadTownElev(p){
+  if(p.townElev!==undefined||!p.town)return;
+  const nm=p.town.length>2?p.town.replace(/[鄉鎮市區]$/,''):p.town;const cty=p.county.replace(/台/g,'臺');
+  try{
+    const r=await jget('https://geocoding-api.open-meteo.com/v1/search?name='+encodeURIComponent(nm)+'&language=zh&countryCode=TW&count=10',15000);
+    const hit=(r.results||[]).find(x=>[x.admin1,x.admin2,x.admin3].some(a=>a&&String(a).replace(/台/g,'臺').includes(cty))&&x.elevation!==undefined);
+    p.townElev=hit?Math.round(hit.elevation):null;saveWx();
+  }catch(e){}
+}
+function adjDays(days,dt){
+  const f=x=>x?Object.assign({},x,{tmax:x.tmax===null?null:x.tmax-dt,tmin:x.tmin===null?null:x.tmin-dt}):x;
+  return days.map(d=>Object.assign({},f(d),{day:f(d.day),night:f(d.night)}));
+}
+const camDelta=p=>p&&p.camp&&p.camp.elev!=null&&p.townElev!=null?(p.camp.elev-p.townElev)*0.006:null;
 function wxPlace(){normWx();return S.wx.places.find(p=>p.id===S.wx.sel)||S.wx.places[0];}
 async function refreshWx(force){
   const p=wxPlace();if(!SY.cfg)return;
   if(!p||!p.town){if(WX.keyOk===undefined){WX.keyOk=null;api('ping').then(r=>{WX.keyOk=!!r.cwa;if(!r.cwa){WX.errCode='cwa_nokey';if(S.tab==='weather')render();}}).catch(()=>{WX.keyOk=undefined;});}return;}
   if(!WX.data[p.id]){try{const c=await LDB.get('docs','meta/wxc-'+p.id);if(c)WX.data[p.id]=c;}catch(e){}}
-  WX.loading=true;WX.err='';WX.errCode='';if(S.tab==='weather')render();
-  try{await loadForecast(p,force);}
-  catch(e){WX.errCode=e&&e.code||'';WX.err=WXERR[WX.errCode]||(navigator.onLine?'氣象署資料暫時抓不到，稍後再試。':'沒有網路，顯示的是上次查到的天氣。');}
+  if(p.camp&&!WX.pt[p.id]){try{const c=await LDB.get('docs','meta/wxp-'+p.id);if(c)WX.pt[p.id]=c;}catch(e){}}
+  WX.loading=true;WX.err='';WX.errCode='';WX.ptErr='';if(S.tab==='weather')render();
+  const jobs=[loadForecast(p,force).catch(e=>{WX.errCode=e&&e.code||'';WX.err=WXERR[WX.errCode]||(navigator.onLine?'氣象署資料暫時抓不到，稍後再試。':'沒有網路，顯示的是上次查到的天氣。');})];
+  if(p.camp)jobs.push(loadPoint(p,force).catch(()=>{WX.ptErr=navigator.onLine?'營地精準預報暫時抓不到，稍後再試。':'沒有網路，顯示的是上次查到的營地預報。';}),loadTownElev(p));
+  await Promise.all(jobs);
   WX.loading=false;if(S.tab==='weather')render();
 }
 function tripDates(){
@@ -948,7 +1015,7 @@ const tRange=x=>x.tmin===null||x.tmax===null?'':(Math.round(x.tmin)===Math.round
 function wxHalf(lbl,x){
   if(!x)return '';
   return `<div class="wx-half"><span class="wx-hl">${lbl}</span><span class="wx-code ${WXCLS(x.wx)}">${esc(x.wx||'—')}</span><span class="wx-t">${tRange(x)}</span>
-    <span class="wx-nums"><span>降雨 ${x.pop===null?'—':x.pop+'%'}</span><span>風 ${x.beau===null?'—':x.beau+' 級'}</span></span></div>`;
+    <span class="wx-nums"><span>降雨 ${x.pop===null?'—':x.pop+'%'}</span><span>風 ${x.beau===null?'—':x.beau+' 級'}</span>${x.gust!=null&&x.beau!=null&&x.gust>x.beau?`<span>陣風 ${x.gust} 級</span>`:''}</span></div>`;
 }
 function keyCard(){
   return `<section class="card wx-trip"><h3 style="margin:0;font-family:var(--f-display);font-weight:400;font-size:18px">設定氣象署授權碼</h3>
@@ -960,7 +1027,7 @@ function keyCard(){
 }
 function renderWeather(){
   normWx();
-  $('#ttl').innerHTML=BR+'營地天氣<small>中央氣象署鄉鎮預報</small>';
+  $('#ttl').innerHTML=BR+'營地天氣<small>營地座標預報＋中央氣象署</small>';
   $('#hdrBtn').innerHTML='';
   const P=S.wx.places,p=wxPlace(),can=S.canWrite&&!S.noDb;
   if(!SY.cfg){
@@ -981,35 +1048,52 @@ function renderWeather(){
     if(can)h+=`<div class="cat-actions"><button class="btn ${S.confirm==='wxdel'?'danger':'ghost'}" data-act="wxDel">${S.confirm==='wxdel'?`確定刪除「${esc(p.name)}」？`:'刪除這個營地'}</button></div>`;
     $('#view').innerHTML=h;return;
   }
-  const c=WX.data[p.id];const TD=tripDates();
+  const cw=WX.data[p.id],pt=p.camp?WX.pt[p.id]:null,dt=camDelta(p);
+  const cwaDays=cw?(dt!==null&&Math.abs(dt)>=0.5?adjDays(cw.days,dt):cw.days):null;
+  const src=p.camp?WX.src:'cwa';
+  const cur=src==='pt'?pt:cw,curDays=src==='pt'?(pt&&pt.days):cwaDays;
+  const TD=tripDates();
   h+=`<section class="card wx-trip">
     <div class="two"><div class="field"><label for="wx-date">出發日期</label><input type="date" id="wx-date" value="${esc(S.wx.date||'')}"></div>
     <div class="field"><label for="wx-days">住幾晚</label><select id="wx-days">${[0,1,2,3,4,5].map(n=>`<option value="${n}" ${+S.wx.days===n?'selected':''}>${n?n+' 晚':'當日來回'}</option>`).join('')}</select></div></div>`;
-  if(c&&TD.size){
-    const ds=c.days.filter(d=>TD.has(d.date));
-    if(!ds.length)h+=`<p class="hint">氣象署的鄉鎮預報只到未來 7 天，出發前一週再來看。</p>`;
+  if((cwaDays||(pt&&pt.days))&&TD.size){
+    const pick=a=>(a||[]).filter(d=>TD.has(d.date));
+    const dsP=pick(pt&&pt.days),dsC=pick(cwaDays),ds=dsP.length>=dsC.length?dsP:dsC;
+    if(!ds.length)h+=`<p class="hint">預報只到未來 7 天，出發前一週再來看。</p>`;
     else{
-      const lv=Math.max(...ds.map(d=>dayRisk(d).lv));
+      const lv=Math.max(...[...dsP,...dsC].map(d=>dayRisk(d).lv));
       const part=ds.length<TD.size?'（還有幾天超過預報範圍，之後再確認）':'';
       h+=`<div class="verdict v${lv}"><b>${['適合出發','要注意天氣','不建議出發'][lv]}</b>
-        <span>${lv===2?'有強風、豪雨或颱風，建議改期。':lv===1?'可以去，但要做好防風防雨。':'預報看起來不錯！'}${part}</span></div>`;
+        <span>${lv===2?'有強風、豪雨或颱風，建議改期。':lv===1?'可以去，但要做好防風防雨。':'預報看起來不錯！'}${part}${dsP.length&&dsC.length?'（營地預報和氣象署，取比較差的來判斷）':''}</span></div>`;
     }
   }else if(!S.wx.date)h+=`<p class="hint">填出發日期，就會幫你判斷那幾天適不適合去。</p>`;
   h+=`</section>`;
-  h+=`<div class="wx-head"><span>${esc(p.county)}${esc(p.town)}・未來一週</span><button class="btn" data-act="wxRefresh" ${WX.loading?'disabled':''}>${WX.loading?'更新中…':'重新整理'}</button></div>`;
-  if(WX.err)h+=`<div class="banner">${esc(WX.err)}</div>`;
-  if(!c&&WX.loading)h+=`<div class="loading">查詢氣象署預報中…</div>`;
-  if(c){
-    const ago=Math.round((Date.now()-c.at)/60000),ud=new Date(c.at),old=ago>360;
+  if(can&&(!p.camp||WX.coordEdit===p.id)){
+    h+=`<section class="card wx-trip"><h3 style="margin:0;font-family:var(--f-display);font-weight:400;font-size:18px">${p.camp?'修改營地座標':'貼上營地座標，天氣更準'}</h3>
+      <p class="hint" style="margin:0">打開 Google 地圖，在營地的位置<b>長按</b>，最上面會出現一串數字（例如 24.33012, 120.90345），點一下就會複製，再貼到這裡。也可以貼 Google 地圖網址（瀏覽器網址列上很長的那種）。</p>
+      <div class="field"><label for="wx-ll">營地座標</label><input id="wx-ll" inputmode="decimal" placeholder="24.33012, 120.90345" value="${p.camp?esc(p.camp.lat+', '+p.camp.lon):''}" autocomplete="off"></div>
+      <div class="tools"><button class="btn sun" data-act="wxCoord">儲存座標</button>${p.camp?'<button class="btn ghost" data-act="wxCoordCancel">取消</button>':''}</div></section>`;
+  }
+  const elevTxt=p.camp&&p.camp.elev!=null?`海拔約 ${p.camp.elev} 公尺`:'';
+  h+=`<div class="wx-head"><span>${esc(p.camp?p.name:p.county+p.town)}・未來一週${elevTxt?`<small style="display:block;font-family:var(--f-body,inherit);font-size:12px;color:var(--muted)">${elevTxt}${can?` ・ <a href="#" data-act="wxCoordEdit" style="color:var(--sky)">改座標</a>`:''}</small>`:''}</span><button class="btn" data-act="wxRefresh" ${WX.loading?'disabled':''}>${WX.loading?'更新中…':'重新整理'}</button></div>`;
+  if(p.camp)h+=`<div class="wx-places" style="margin-top:0"><button class="wx-place ${src==='pt'?'on':''}" data-act="wxSrc" data-v="pt">營地精準預報</button><button class="wx-place ${src==='cwa'?'on':''}" data-act="wxSrc" data-v="cwa">氣象署${esc(p.town)}${dt!==null&&Math.abs(dt)>=0.5?'（海拔修正）':''}</button></div>`;
+  const err=src==='pt'?WX.ptErr:WX.err;
+  if(err)h+=`<div class="banner">${esc(err)}</div>`;
+  if(!cur&&WX.loading)h+=`<div class="loading">${src==='pt'?'查詢營地預報中…':'查詢氣象署預報中…'}</div>`;
+  if(src==='cwa'&&cw&&dt!==null&&Math.abs(dt)>=0.5)h+=`<p class="hint" style="margin:0 4px 8px">營地約 ${p.camp.elev} 公尺，${esc(p.town)}市區約 ${p.townElev} 公尺，溫度已${dt>0?'調低':'調高'}約 ${Math.abs(dt).toFixed(1)}°C（每高 100 公尺約低 0.6°C）。</p>`;
+  if(cur&&curDays){
+    const ago=Math.round((Date.now()-cur.at)/60000),ud=new Date(cur.at),old=ago>360;
     if(old&&!WX.loading)h+=`<div class="banner">這是 ${ud.getMonth()+1}/${ud.getDate()} 查到的舊預報，按「重新整理」抓最新的。</div>`;
-    h+=`<ul class="items card wx-list">`+c.days.filter(d=>d.date>=today()).map(d=>{const {lv,r}=dayRisk(d);const [y,m,dd]=d.date.split('-').map(Number);const wd=WK[new Date(y,m-1,dd).getDay()];
+    h+=`<ul class="items card wx-list">`+curDays.filter(d=>d.date>=today()).slice(0,7).map(d=>{const {lv,r}=dayRisk(d);const [y,m,dd]=d.date.split('-').map(Number);const wd=WK[new Date(y,m-1,dd).getDay()];
       return `<li class="wx-day ${TD.has(d.date)?'trip':''} l${lv}">
         <div class="wx-date"><b>${m}/${dd}</b><small>週${wd}</small>${TD.has(d.date)?'<span class="tag must" style="margin-top:4px">出發</span>':''}</div>
         <div class="wx-main">${wxHalf('白天',d.day)}${wxHalf('晚上',d.night)}
         ${r.length?`<div class="wx-risk">${r.map(esc).join('・')}</div>`:''}</div></li>`;}).join('')+`</ul>
-      <p class="hint" style="margin:8px 4px 0">更新於 ${ud.getMonth()+1}/${ud.getDate()} ${ud.getHours()}:${String(ud.getMinutes()).padStart(2,'0')}（${ago<1?'剛剛':ago<60?ago+' 分鐘前':Math.round(ago/60)+' 小時前'}）。切回這頁時會自動更新。資料來源：中央氣象署鄉鎮天氣預報（一天發布 4 次）。降雨機率只提供 3 天內。</p>`;
+      <p class="hint" style="margin:8px 4px 0">更新於 ${ud.getMonth()+1}/${ud.getDate()} ${ud.getHours()}:${String(ud.getMinutes()).padStart(2,'0')}（${ago<1?'剛剛':ago<60?ago+' 分鐘前':Math.round(ago/60)+' 小時前'}）。切回這頁時會自動更新。${src==='pt'
+        ?'資料來源：Open-Meteo 全球數值模式，依營地座標和海拔計算。山區午後雷陣雨、起霧，以出發前一兩天的預報較準。'
+        :'資料來源：中央氣象署鄉鎮天氣預報（一天發布 4 次）。降雨機率只提供 3 天內。'}</p>`;
   }
-  h+=wxLinks(p,c);
+  h+=wxLinks(p,cw);
   if(can)h+=`<div class="cat-actions"><button class="btn ${S.confirm==='wxdel'?'danger':'ghost'}" data-act="wxDel">${S.confirm==='wxdel'?`確定刪除「${esc(p.name)}」？`:'刪除這個營地'}</button></div>`;
   $('#view').innerHTML=h;
 }
@@ -1032,8 +1116,10 @@ function renderWxSheet(el){
       ${f.busy?'<div class="hint">讀取鄉鎮中…</div>':f.towns?`<select id="wx-town"><option value="">請選擇鄉鎮</option>${f.towns.map(t=>`<option ${f.town===t?'selected':''}>${esc(t)}</option>`).join('')}</select>`:'<div class="hint">先選縣市</div>'}</div>
     ${f.err?`<div class="banner">${esc(f.err)}</div>`:''}
     <div class="field"><label for="wx-name">營地名稱（顯示用）</label><input id="wx-name" value="${esc(f.name||'')}" placeholder="例如：森日快樂露營區"></div>
+    <div class="field"><label for="wx-ll2">營地座標（建議填，天氣會準很多）</label><input id="wx-ll2" inputmode="decimal" value="${esc(f.ll||'')}" placeholder="24.33012, 120.90345" autocomplete="off"></div>
+    <p class="hint" style="margin-top:-4px">Google 地圖在營地位置<b>長按</b>，點最上面那串數字就會複製，貼到這裡。</p>
     <button type="button" class="btn sun newtrip" data-act="wxSave">儲存這個營地</button>
-    <p class="hint">預報以鄉鎮公所的位置為準。營地在山上的話，實際溫度通常會再低一些。</p>
+    <p class="hint">氣象署的鄉鎮預報以鄉鎮公所的位置為準；有填座標的話，會另外算營地本身的預報，並依營地海拔修正溫度。</p>
   </form>`;
 }
 async function wxLoadTowns(county){
@@ -1289,8 +1375,10 @@ document.addEventListener('click',async e=>{
     case 'wxSave':{const f=sheetState;const county=$('#wx-county').value;const t=$('#wx-town');const town=t?t.value:'';
       if(!county||!town){toast('請選擇縣市和鄉鎮');return;}
       const nm=($('#wx-name').value||'').trim()||town;normWx();
-      if(f.redo){const x=S.wx.places.find(x=>x.id===f.redo);if(x){x.name=nm;x.county=county;x.town=town;delete x.lat;delete x.lon;delete WX.data[x.id];}}
-      else{const id=newId();S.wx.places.push({id,name:nm,county,town});S.wx.sel=id;}
+      const llt=($('#wx-ll2')&&$('#wx-ll2').value||'').trim();const ll=llt?parseLL(llt):null;
+      if(llt&&!ll){toast('看不懂這個座標，請貼像「24.33012, 120.90345」這樣的數字');return;}
+      if(f.redo){const x=S.wx.places.find(x=>x.id===f.redo);if(x){if(x.county!==county||x.town!==town)delete x.townElev;x.name=nm;x.county=county;x.town=town;delete x.lat;delete x.lon;if(ll)x.camp=ll;delete WX.data[x.id];delete WX.pt[x.id];}}
+      else{const id=newId();const np={id,name:nm,county,town};if(ll)np.camp=ll;S.wx.places.push(np);S.wx.sel=id;}
       saveWx();closeSheet();render();refreshWx(true);break;}
     case 'wxKeySave':{const k=($('#wx-key').value||'').trim();if(!k){toast('請貼上授權碼');return;}
       WX.keyBusy=true;WX.keyErr='';render();
@@ -1298,6 +1386,12 @@ document.addEventListener('click',async e=>{
       catch(e){WX.keyErr=e&&e.code==='cwa_badkey'?'授權碼不對，請確認是 CWA- 開頭的那一串，整串複製。':e&&e.code==='unknown_action'?WXERR.unknown_action:'連不到氣象署，請稍後再試。';}
       WX.keyBusy=false;render();break;}
     case 'wxRefresh': refreshWx(true);break;
+    case 'wxSrc': WX.src=b.dataset.v;render();break;
+    case 'wxCoordEdit': e.preventDefault&&e.preventDefault();WX.coordEdit=wxPlace()&&wxPlace().id;render();{const el=$('#wx-ll');if(el)el.focus();}break;
+    case 'wxCoordCancel': WX.coordEdit=null;render();break;
+    case 'wxCoord':{const p=wxPlace();if(!p)return;const ll=parseLL($('#wx-ll').value);
+      if(!ll){toast('看不懂這個座標，請貼像「24.33012, 120.90345」這樣的數字');return;}
+      p.camp=ll;delete WX.pt[p.id];WX.coordEdit=null;WX.src='pt';saveWx();render();refreshWx(true);toast('營地座標存好了');break;}
     case 'wxDel':
       if(S.confirm!=='wxdel'){setConfirm('wxdel');render();return;}
       S.confirm=null;{const p=wxPlace();S.wx.places=S.wx.places.filter(x=>x.id!==p.id);S.wx.sel=S.wx.places[0]&&S.wx.places[0].id;saveWx();render();refreshWx();}break;
@@ -1347,6 +1441,7 @@ document.addEventListener('change',e=>{
   const el=e.target, a=el.dataset.act;
   if(a==='renameItem'||a==='noteItem'){const li=el.closest('[data-i]');const {i}=findItem(li.dataset.c,li.dataset.i);if(!i)return;const v=el.value.trim();
     if(a==='renameItem'){if(v&&v!==i.name){i.name=v;saveGear();}}else if(v!==(i.note||'')){if(v)i.note=v;else delete i.note;saveGear();}}
+  if(el.id==='wx-ll2'){if(sheetState)sheetState.ll=el.value;return;}
   if(el.id==='wx-county'){wxLoadTowns(el.value);return;}
   if(el.id==='wx-town'){const f=sheetState;f.town=el.value;const n=$('#wx-name');if(n&&!n.value.trim())n.value=el.value;f.name=n?n.value:'';return;}
   if(el.id==='wx-date'||el.id==='wx-days'){normWx();if(el.id==='wx-date')S.wx.date=el.value;else S.wx.days=+el.value;saveWx();render();return;}
